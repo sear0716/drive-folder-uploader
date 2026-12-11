@@ -2,6 +2,12 @@
   "name": "drive-folder-uploader",
   "version": "1.0.0",
   "description": "Upload the child folders of a local folder to Google Drive one at a time, verified, resumable and schedulable (rclone + launchd).",
+  "author": {
+    "name": "sear0716",
+    "url": "https://github.com/sear0716"
+  },
+  "homepage": "https://github.com/sear0716/drive-folder-uploader",
+  "repository": "https://github.com/sear0716/drive-folder-uploader",
   "keywords": [
     "google-drive",
     "upload",
@@ -9,7 +15,5 @@
     "rclone",
     "macos"
   ],
-  "license": "MIT",
-  "homepage": "https://github.com/sear0716/drive-folder-uploader",
-  "repository": "https://github.com/sear0716/drive-folder-uploader"
+  "license": "MIT"
 }

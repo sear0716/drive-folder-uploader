@@ -35,7 +35,7 @@ else
   echo "rclone installed: $("$BIN_DIR/rclone" version | head -1)"
 fi
 
-install -m 755 "$HERE/bin/drive-uploader" "$TARGET"
+install -m 755 "$HERE/scripts/drive-uploader" "$TARGET"
 echo "Installed $TARGET"
 
 if ! grep -qs ".local/bin" "$HOME/.zshrc" 2>/dev/null && [ "$BIN_DIR" = "$HOME/.local/bin" ]; then

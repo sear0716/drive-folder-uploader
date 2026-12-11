@@ -1,6 +1,10 @@
 {
   "name": "drive-folder-uploader",
-  "owner": { "name": "drive-folder-uploader maintainers" },
+  "description": "Upload the child folders of a local Mac folder to Google Drive one at a time: verified, resumable, schedulable.",
+  "owner": {
+    "name": "sear0716",
+    "url": "https://github.com/sear0716"
+  },
   "plugins": [
     {
       "name": "drive-folder-uploader",
