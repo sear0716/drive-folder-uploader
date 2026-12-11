@@ -22,7 +22,7 @@ up automatically.
 **A. As a Claude Code plugin** (Claude runs the commands and the uploads for you):
 
 ```bash
-claude plugin marketplace add <git-url-or-local-path-of-this-folder>
+claude plugin marketplace add sear0716/drive-folder-uploader
 ```
 
 ```bash
@@ -33,6 +33,10 @@ Then ask Claude: *"Set up uploading the subfolders of ~/ToUpload to my Google Dr
 Claude still needs you for steps 2 and 4: they involve your Google account.
 
 **B. Plain terminal, no Claude needed:**
+
+```bash
+git clone https://github.com/sear0716/drive-folder-uploader.git && cd drive-folder-uploader
+```
 
 ```bash
 ./install.sh
