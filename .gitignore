@@ -1,0 +1,5 @@
+.DS_Store
+# never commit Google sign-in files
+rclone.conf
+*.tsv
+*.log

@@ -1,0 +1,11 @@
+{
+  "name": "drive-folder-uploader",
+  "owner": { "name": "drive-folder-uploader maintainers" },
+  "plugins": [
+    {
+      "name": "drive-folder-uploader",
+      "source": "./",
+      "description": "Upload child folders of a local folder to Google Drive one at a time, verified and resumable."
+    }
+  ]
+}

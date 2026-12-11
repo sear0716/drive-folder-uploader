@@ -1,0 +1,417 @@
+#!/usr/bin/env bash
+# drive-uploader: upload the child folders of one local folder to Google Drive,
+# one folder at a time, verifying each before moving on. Uses rclone.
+#
+#   drive-uploader setup        configure source, destination, Google sign-in
+#   drive-uploader run          upload the next pending folder(s)
+#   drive-uploader status       show uploaded / pending folders
+#   drive-uploader schedule N   run automatically every N minutes (launchd)
+#   drive-uploader help         all commands
+set -euo pipefail
+
+VERSION="1.0.0"
+CONFIG_DIR="${DRIVE_UPLOADER_CONFIG_DIR:-$HOME/.config/drive-uploader}"
+CONFIG_FILE="$CONFIG_DIR/config"
+STATE_DIR="${DRIVE_UPLOADER_STATE_DIR:-$HOME/.local/state/drive-uploader}"
+DONE_FILE="$STATE_DIR/uploaded.tsv"
+LOG_FILE="$STATE_DIR/upload.log"
+LOCK_DIR="$STATE_DIR/run.lock"
+LABEL="${DRIVE_UPLOADER_LABEL:-com.drive-uploader.agent}"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+# ---- defaults (overridden by the config file) -------------------------------
+SOURCE_DIR=""                 # local folder whose child folders get uploaded
+REMOTE="gdrive"               # rclone remote name for Google Drive
+DEST_PATH="Uploads"           # Drive folder the child folders go into
+BATCH=1                       # folders per run; 0 = all pending
+AFTER_UPLOAD="keep"           # keep | move  (move = move local folder to DONE_DIR)
+DONE_DIR=""                   # where folders go when AFTER_UPLOAD=move
+INTERVAL_MINUTES=60           # default schedule interval
+NOTIFY="yes"                  # macOS notifications on success/failure
+RCLONE_FLAGS="--transfers 4 --checkers 8 --retries 5 --low-level-retries 10"
+
+die()  { echo "drive-uploader: $*" >&2; exit 1; }
+log()  { mkdir -p "$STATE_DIR"; printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG_FILE"; }
+
+notify() {
+  [ "$NOTIFY" = "yes" ] || return 0
+  command -v osascript >/dev/null 2>&1 || return 0
+  osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' \
+            -e 'end run' "Drive uploader: $1" "$2" >/dev/null 2>&1 || true
+}
+
+load_config() {
+  [ -f "$CONFIG_FILE" ] || die "no config found at $CONFIG_FILE. Run: drive-uploader setup"
+  # shellcheck source=/dev/null
+  . "$CONFIG_FILE"
+  [ -n "$SOURCE_DIR" ] || die "SOURCE_DIR is empty in $CONFIG_FILE"
+  [ -d "$SOURCE_DIR" ] || die "source folder does not exist: $SOURCE_DIR"
+  case "$BATCH" in ''|*[!0-9]*) die "BATCH must be a whole number (0 = all)";; esac
+  case "$AFTER_UPLOAD" in keep|move) ;; *) die "AFTER_UPLOAD must be keep or move";; esac
+  if [ "$AFTER_UPLOAD" = "move" ] && [ -z "$DONE_DIR" ]; then die "AFTER_UPLOAD=move needs DONE_DIR"; fi
+}
+
+need_rclone() {
+  command -v rclone >/dev/null 2>&1 || die "rclone is not installed. Run the bundled install.sh, or: brew install rclone"
+}
+
+dest_for() { printf '%s:%s%s' "$REMOTE" "${DEST_PATH:+$DEST_PATH/}" "$1"; }
+
+# Child folder names of SOURCE_DIR, sorted, NUL-separated. Hidden folders and
+# DONE_DIR (if it sits inside SOURCE_DIR) are skipped.
+children() {
+  find "$SOURCE_DIR" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 | sort -z |
+  while IFS= read -r -d '' p; do
+    if [ -n "$DONE_DIR" ] && [ -d "$DONE_DIR" ] && [ "$p" -ef "$DONE_DIR" ]; then continue; fi
+    printf '%s\0' "${p##*/}"
+  done
+}
+
+is_done() { [ -f "$DONE_FILE" ] && cut -f1 "$DONE_FILE" | grep -Fxq -- "$1"; }
+
+# In "move" mode anything still in the source folder is pending (uploaded ones
+# were moved out). In "keep" mode the uploaded.tsv ledger decides.
+is_pending() {
+  if [ "$AFTER_UPLOAD" = "move" ]; then return 0; fi
+  ! is_done "$1"
+}
+
+acquire_lock() {
+  mkdir -p "$STATE_DIR"
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    local pid; pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      echo "drive-uploader: another run (pid $pid) is still uploading; exiting."; exit 0
+    fi
+    rm -rf "$LOCK_DIR"; mkdir "$LOCK_DIR"
+  fi
+  echo $$ > "$LOCK_DIR/pid"
+  trap 'rm -rf "$LOCK_DIR"' EXIT
+}
+
+EXCLUDES=(--exclude '.DS_Store' --exclude '._*' --exclude 'Icon?')
+
+upload_one() {
+  local name="$1" dry="$2" src="$SOURCE_DIR/$1" dst progress=()
+  dst="$(dest_for "$name")"
+  [ -t 1 ] && progress=(--progress)
+  log "START  $name -> $dst"
+  # shellcheck disable=SC2086
+  if ! rclone copy "$src" "$dst" --create-empty-src-dirs "${EXCLUDES[@]}" $RCLONE_FLAGS $dry \
+        ${progress[@]+"${progress[@]}"} --log-file "$LOG_FILE" --log-level NOTICE \
+        --stats 1m --stats-log-level NOTICE; then
+    log "FAIL   $name (copy failed; it will be retried on the next run)"
+    notify "upload failed" "$name"; return 1
+  fi
+  if [ -n "$dry" ]; then log "DRYRUN $name (nothing was uploaded)"; return 0; fi
+
+  if ! rclone check "$src" "$dst" --one-way "${EXCLUDES[@]}" --log-file "$LOG_FILE" --log-level ERROR; then
+    log "FAIL   $name (verification found missing or different files; will retry)"
+    notify "verification failed" "$name"; return 1
+  fi
+
+  printf '%s\t%s\t%s\n' "$name" "$(date '+%Y-%m-%d %H:%M:%S')" "$dst" >> "$DONE_FILE"
+
+  if [ "$AFTER_UPLOAD" = "move" ]; then
+    mkdir -p "$DONE_DIR"
+    local target="$DONE_DIR/$name"
+    [ -e "$target" ] && target="$target.$(date '+%Y%m%d-%H%M%S')"
+    mv "$src" "$target" || log "WARN   uploaded $name but could not move it to $target"
+  fi
+  log "DONE   $name"
+  notify "uploaded" "$name"
+}
+
+cmd_run() {
+  local dry=""
+  case "${1:-}" in --dry-run|-n) dry="--dry-run";; "") ;; *) die "unknown option for run: $1";; esac
+  load_config; need_rclone; acquire_lock
+  rclone lsd "$REMOTE:" --max-depth 1 >/dev/null 2>&1 \
+    || die "cannot reach '$REMOTE:'. Sign in again with: rclone config reconnect $REMOTE:"
+
+  local name count=0 uploaded=0 rc=0
+  while IFS= read -r -d '' name; do
+    is_pending "$name" || continue
+    if [ "$BATCH" -gt 0 ] && [ "$count" -ge "$BATCH" ]; then break; fi
+    count=$((count + 1))
+    if upload_one "$name" "$dry"; then uploaded=$((uploaded + 1)); else rc=1; break; fi
+  done < <(children)
+
+  if [ "$count" -eq 0 ]; then log "IDLE   nothing pending in $SOURCE_DIR"; fi
+  [ "$rc" -eq 0 ] && [ "$uploaded" -gt 0 ] && [ -z "$dry" ] && log "BATCH  uploaded $uploaded folder(s)"
+  return "$rc"
+}
+
+cmd_status() {
+  load_config
+  local name done_n=0 pend_n=0 pend_list=""
+  while IFS= read -r -d '' name; do
+    if is_pending "$name"; then pend_n=$((pend_n + 1)); pend_list="$pend_list  - $name"$'\n'; fi
+  done < <(children)
+  [ -f "$DONE_FILE" ] && done_n="$(wc -l < "$DONE_FILE" | tr -d ' ')"
+  echo "Source:       $SOURCE_DIR"
+  echo "Destination:  $(dest_for '')"
+  echo "Per run:      $( [ "$BATCH" -eq 0 ] && echo 'all pending' || echo "$BATCH folder(s)" )"
+  echo "After upload: $AFTER_UPLOAD${DONE_DIR:+ (done folder: $DONE_DIR)}"
+  echo "Uploaded:     $done_n"
+  echo "Pending:      $pend_n"
+  [ -n "$pend_list" ] && printf '%s' "$pend_list"
+  if [ -d "$LOCK_DIR" ] && kill -0 "$(cat "$LOCK_DIR/pid" 2>/dev/null || echo 0)" 2>/dev/null; then
+    echo "Running now:  yes"
+  fi
+  if [ -f "$PLIST" ]; then
+    local secs; secs="$(/usr/libexec/PlistBuddy -c 'Print :StartInterval' "$PLIST" 2>/dev/null || echo '?')"
+    echo "Schedule:     every $(( ${secs:-0} / 60 )) min (launchd: $LABEL)"
+  else
+    echo "Schedule:     off (manual runs only)"
+  fi
+}
+
+cmd_list_uploaded() { [ -f "$DONE_FILE" ] && column -t -s $'\t' "$DONE_FILE" || echo "nothing uploaded yet"; }
+
+prompt() { # prompt VAR "Question" default
+  local ans; read -r -p "$2 [${3}]: " ans || true
+  printf -v "$1" '%s' "${ans:-$3}"
+}
+
+cmd_setup() {
+  [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+  local interactive=yes client_id="" client_secret="" shared=no
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --source)        SOURCE_DIR="$2"; interactive=no; shift 2;;
+      --dest)          DEST_PATH="$2"; shift 2;;
+      --remote)        REMOTE="$2"; shift 2;;
+      --batch)         BATCH="$2"; shift 2;;
+      --after)         AFTER_UPLOAD="$2"; shift 2;;
+      --done-dir)      DONE_DIR="$2"; shift 2;;
+      --interval)      INTERVAL_MINUTES="$2"; shift 2;;
+      --notify)        NOTIFY="$2"; shift 2;;
+      --client-id)     client_id="$2"; shift 2;;
+      --client-secret) client_secret="$2"; shift 2;;
+      --shared-login)  shared=yes; shift;;
+      *) die "unknown setup option: $1";;
+    esac
+  done
+
+  if [ "$interactive" = yes ]; then
+    echo "Drive uploader setup. Press Enter to keep the value in brackets."
+    prompt SOURCE_DIR "Local folder whose child folders should be uploaded" "${SOURCE_DIR:-$HOME/ToUpload}"
+    prompt DEST_PATH  "Google Drive folder to upload into (created if missing)" "$DEST_PATH"
+    prompt BATCH      "Folders per run (1 = one at a time, 0 = all pending)" "$BATCH"
+    prompt AFTER_UPLOAD "After a folder is uploaded: keep it or move it locally (keep/move)" "$AFTER_UPLOAD"
+    if [ "$AFTER_UPLOAD" = move ]; then
+      prompt DONE_DIR "Move uploaded folders to" "${DONE_DIR:-$(dirname "$SOURCE_DIR")/Uploaded}"
+    fi
+  fi
+  SOURCE_DIR="${SOURCE_DIR/#\~/$HOME}"; DONE_DIR="${DONE_DIR/#\~/$HOME}"
+  SOURCE_DIR="${SOURCE_DIR%/}"; DEST_PATH="${DEST_PATH#/}"; DEST_PATH="${DEST_PATH%/}"
+  [ -d "$SOURCE_DIR" ] || die "source folder does not exist: $SOURCE_DIR"
+
+  mkdir -p "$CONFIG_DIR" "$STATE_DIR"
+  {
+    echo "# drive-uploader config ($(date '+%Y-%m-%d')). Edit freely; shell syntax."
+    printf 'SOURCE_DIR=%q\n' "$SOURCE_DIR"
+    printf 'REMOTE=%q\n' "$REMOTE"
+    printf 'DEST_PATH=%q\n' "$DEST_PATH"
+    printf 'BATCH=%q\n' "$BATCH"
+    printf 'AFTER_UPLOAD=%q\n' "$AFTER_UPLOAD"
+    printf 'DONE_DIR=%q\n' "$DONE_DIR"
+    printf 'INTERVAL_MINUTES=%q\n' "$INTERVAL_MINUTES"
+    printf 'NOTIFY=%q\n' "$NOTIFY"
+    printf 'RCLONE_FLAGS=%q\n' "$RCLONE_FLAGS"
+  } > "$CONFIG_FILE"
+  echo "Saved $CONFIG_FILE"
+  load_config
+
+  need_rclone
+  echo
+  if [ "$interactive" = yes ] || [ -n "$client_id" ] || [ "$shared" = yes ]; then
+    do_connect "$client_id" "$client_secret" "$shared"
+  elif rclone lsd "$REMOTE:" --max-depth 1 >/dev/null 2>&1; then
+    echo "Google Drive is already connected as '$REMOTE:'."
+  else
+    echo "Settings saved. Google Drive is not connected yet."
+    echo "Next, run this in your own Terminal (it asks for your Google login ID; see README):"
+    echo "  drive-uploader connect"
+    return 0
+  fi
+  echo
+  echo "Next: drive-uploader run --dry-run   (preview)"
+  echo "      drive-uploader run             (upload the next folder)"
+  echo "      drive-uploader schedule $INTERVAL_MINUTES   (automate)"
+}
+
+# Connect (or reconnect) the rclone remote. Uses your own Google OAuth client ID:
+# rclone's shared one is often rate limited (Error 403: rate_limit_exceeded).
+do_connect() {
+  local client_id="${1:-}" client_secret="${2:-}" shared="${3:-no}"
+  need_rclone
+  if rclone listremotes | grep -Fxq "$REMOTE:"; then
+    if rclone lsd "$REMOTE:" --max-depth 1 >/dev/null 2>&1; then
+      echo "Google Drive is already connected as '$REMOTE:'."; return 0
+    fi
+    echo "Removing the unfinished or expired connection '$REMOTE:'..."
+    rclone config delete "$REMOTE"
+  fi
+  if [ -z "$client_id" ] && [ "$shared" != yes ]; then
+    [ -t 0 ] || die "no Google login ID given. Run 'drive-uploader connect' in Terminal, or add --shared-login to try rclone's shared login."
+    cat <<'EOF'
+Google Drive needs a login ID ("OAuth client ID"). Create your own, free, once,
+about 10 minutes: README section "Create your Google login ID".
+(Press Enter without a Client ID to try rclone's shared login instead.
+ It is often blocked with "Error 403: rate_limit_exceeded".)
+EOF
+    read -r -p "Client ID: " client_id || true
+    if [ -n "$client_id" ]; then
+      read -r -s -p "Client secret (typing is hidden): " client_secret || true; echo
+      [ -n "$client_secret" ] || die "a Client ID needs its Client secret"
+    fi
+  fi
+  [ -n "$client_id" ] && [ -z "$client_secret" ] && die "--client-id needs --client-secret"
+
+  echo "A browser window will open: sign in to Google and click Allow."
+  if [ -n "$client_id" ]; then
+    echo "If Google says the app isn't verified: Advanced > Go to (your app) (unsafe). It is your own app."
+  fi
+  local extra=()
+  [ -n "$client_id" ] && extra+=("client_id=$client_id" "client_secret=$client_secret")
+  if ! rclone config create "$REMOTE" drive scope=drive ${extra[@]+"${extra[@]}"}; then
+    rclone config delete "$REMOTE" >/dev/null 2>&1 || true
+    die "sign-in did not finish. Run 'drive-uploader connect' to try again."
+  fi
+  if ! rclone lsd "$REMOTE:" --max-depth 1 >/dev/null 2>&1; then
+    rclone config delete "$REMOTE" >/dev/null 2>&1 || true
+    die "could not reach Google Drive after sign-in. If the browser showed 'rate_limit_exceeded', create your own login ID (README) and run 'drive-uploader connect'."
+  fi
+  echo "Google Drive connected as '$REMOTE:'."
+}
+
+cmd_connect() {
+  local client_id="" client_secret="" shared=no
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --client-id)     client_id="$2"; shift 2;;
+      --client-secret) client_secret="$2"; shift 2;;
+      --shared-login)  shared=yes; shift;;
+      *) die "unknown connect option: $1";;
+    esac
+  done
+  [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+  do_connect "$client_id" "$client_secret" "$shared"
+}
+
+xml_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' <<<"$1"; }
+
+cmd_schedule() {
+  load_config
+  local mins="${1:-$INTERVAL_MINUTES}" self
+  case "$mins" in ''|*[!0-9]*|0) die "interval must be a whole number of minutes";; esac
+  self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+  mkdir -p "$(dirname "$PLIST")" "$STATE_DIR"
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$(xml_escape "$LABEL")</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$(xml_escape "$self")</string>
+    <string>run</string>
+  </array>
+  <key>StartInterval</key><integer>$((mins * 60))</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$(xml_escape "$STATE_DIR/launchd.out.log")</string>
+  <key>StandardErrorPath</key><string>$(xml_escape "$STATE_DIR/launchd.err.log")</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$(xml_escape "$HOME/.local/bin"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+  launchctl bootstrap "gui/$(id -u)" "$PLIST"
+  echo "Scheduled: every $mins min (and now). Each run uploads $( [ "$BATCH" -eq 0 ] && echo 'all pending folders' || echo "$BATCH folder(s)" )."
+  echo "Turn off with: drive-uploader unschedule"
+}
+
+cmd_unschedule() {
+  launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+  rm -f "$PLIST"
+  echo "Schedule removed."
+}
+
+cmd_reset() {
+  [ $# -eq 1 ] || die "usage: drive-uploader reset <folder-name> | --all"
+  [ -f "$DONE_FILE" ] || { echo "ledger is empty"; return 0; }
+  if [ "$1" = "--all" ]; then
+    mv "$DONE_FILE" "$DONE_FILE.bak.$(date '+%Y%m%d-%H%M%S')"; echo "Ledger cleared (backup kept)."
+  else
+    awk -F'\t' -v n="$1" '$1 != n' "$DONE_FILE" > "$DONE_FILE.tmp" && mv "$DONE_FILE.tmp" "$DONE_FILE"
+    echo "'$1' will be uploaded again on the next run."
+  fi
+}
+
+cmd_doctor() {
+  local ok=yes
+  if command -v rclone >/dev/null 2>&1; then echo "ok    rclone $(rclone version 2>/dev/null | head -1 | awk '{print $2}')"; else echo "FAIL  rclone not installed"; ok=no; fi
+  if [ -f "$CONFIG_FILE" ]; then echo "ok    config $CONFIG_FILE"; else echo "FAIL  no config (run setup)"; ok=no; fi
+  if [ "$ok" = yes ]; then
+    load_config
+    echo "ok    source folder $SOURCE_DIR"
+    if rclone lsd "$REMOTE:" --max-depth 1 >/dev/null 2>&1; then echo "ok    Google Drive reachable as '$REMOTE:'"
+    else echo "FAIL  cannot reach '$REMOTE:' (rclone config reconnect $REMOTE:)"; fi
+    case "$SOURCE_DIR" in
+      "$HOME/Documents"*|"$HOME/Desktop"*|"$HOME/Downloads"*|/Volumes/*)
+        [ -f "$PLIST" ] && echo "note  scheduled runs read a protected folder: if they fail with 'Operation not permitted', give /bin/bash Full Disk Access (System Settings > Privacy & Security).";;
+    esac
+  fi
+  [ -f "$PLIST" ] && echo "ok    schedule installed ($PLIST)" || echo "info  no schedule"
+  if [ -f "$LOG_FILE" ]; then echo "--- last log lines ---"; tail -n 5 "$LOG_FILE"; fi
+}
+
+usage() {
+  cat <<EOF
+drive-uploader $VERSION: upload child folders to Google Drive, one at a time.
+
+  setup [--source DIR --dest DRIVE/PATH --batch N --after keep|move --done-dir DIR
+         --remote NAME --interval MIN]
+                     Configure (interactive without --source). Interactive setup also connects Drive.
+  connect [--client-id ID --client-secret SECRET | --shared-login]
+                     Sign in to Google Drive (asks for your own login ID; see README).
+                     Also fixes an unfinished or expired sign-in.
+  run [--dry-run]    Upload the next BATCH pending folder(s); stops at the first failure.
+  status             Show configuration and pending folders.
+  uploaded           List uploaded folders with time and Drive path.
+  schedule [MIN]     Run automatically every MIN minutes via launchd (default $INTERVAL_MINUTES).
+  unschedule         Stop automatic runs.
+  reset NAME|--all   Mark a folder (or everything) as not uploaded.
+  logs [N]           Show the last N log lines (default 40).
+  doctor             Check installation, sign-in and schedule.
+
+Config: $CONFIG_FILE
+State:  $STATE_DIR
+EOF
+}
+
+cmd="${1:-help}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+  setup)      cmd_setup "$@";;
+  connect)    cmd_connect "$@";;
+  run)        cmd_run "$@";;
+  status)     cmd_status;;
+  uploaded)   cmd_list_uploaded;;
+  schedule)   cmd_schedule "$@";;
+  unschedule) cmd_unschedule;;
+  reset)      cmd_reset "$@";;
+  logs)       tail -n "${1:-40}" "$LOG_FILE" 2>/dev/null || echo "no log yet";;
+  doctor)     cmd_doctor;;
+  version|--version) echo "$VERSION";;
+  help|-h|--help) usage;;
+  *) usage; exit 1;;
+esac
